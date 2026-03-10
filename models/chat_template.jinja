@@ -1,0 +1,111 @@
+{# =========================
+vLLM chat_template_content_format AUTO-DETECT NOTE
+-----------------------------------------------
+vLLM 会通过扫描 Jinja AST 来“猜测” content format（string vs openai）。
+如果你把 list-content 的处理隐藏在 macro（例如 render_content(content) 里 for part in content），
+auto-detect 往往无法推导出 content 来自 message.content，导致误判为 'string'，
+从而在 llm.chat 路径下丢失 image placeholder / tools 前缀，prompt token 长度大幅下降、准确率显著下降。
+
+因此：必须在主模板中显式出现 `for part in message.content` 这类结构，
+或在调用端手动指定 `chat_template_content_format="openai"`。
+========================= #}
+
+{%- macro render_content_string_only(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- else -%}
+        {{- content|string -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- set _enable_thinking = (enable_thinking is defined and enable_thinking) -%}
+
+{%- if tools %}
+    {{- '<|im_start|>system\n' }}
+    {%- if messages[0].role == 'system' %}
+        {{- render_content_string_only(messages[0].content) + '\n\n' }}
+    {%- endif %}
+    {{- "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>" }}
+    {%- for tool in tools %}
+        {{- "\n" }}{{- tool | tojson -}}
+    {%- endfor %}
+    {{- "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n" }}
+{%- else %}
+    {%- if messages[0].role == 'system' %}
+        {{- '<|im_start|>system\n' + render_content_string_only(messages[0].content) + '<|im_end|>\n' }}
+    {%- endif %}
+{%- endif %}
+
+{%- for message in messages %}
+    {%- if (message.role == "user") or (message.role == "system" and not loop.first) %}
+        {{- '<|im_start|>' + message.role + '\n' }}
+
+        {# ---- 关键：在主模板显式展开 message.content 的 openai parts，便于 vLLM auto 检测 ---- #}
+        {%- if message.content is string -%}
+            {{- message.content -}}
+        {%- elif message.content is sequence -%}
+            {%- for part in message.content -%}
+                {%- if part is string -%}
+                    {{- part -}}
+                {%- elif part is mapping -%}
+                    {%- if part["type"] == "text" -%}
+                        {{- part.get("text", "") -}}
+                    {%- elif part["type"] == "image_url" -%}
+                        {{- "(<image>./</image>)" -}}
+                    {%- elif part["type"] == "image" -%}
+                        {{- "(<image>./</image>)" -}}
+                    {%- else -%}
+                        {{- part | tojson -}}
+                    {%- endif -%}
+                {%- else -%}
+                    {{- part|string -}}
+                {%- endif -%}
+                {%- if not loop.last -%}{{- "\n" -}}{%- endif -%}
+            {%- endfor -%}
+        {%- else -%}
+            {{- message.content|string -}}
+        {%- endif -%}
+
+        {{- '<|im_end|>\n' }}
+
+    {%- elif message.role == "assistant" %}
+        {%- set content = message.content %}
+        {%- if message.reasoning_content is defined and message.reasoning_content is not none %}
+            {{- '<|im_start|>' + message.role + '\n<think>\n' + message.reasoning_content.strip('\n') + '\n</think>\n\n' + (content|string).lstrip('\n') }}
+        {%- else %}
+            {{- '<|im_start|>' + message.role + '\n' + (content|string) }}
+        {%- endif %}
+        {%- if message.tool_calls %}
+            {%- for tool_call in message.tool_calls %}
+                {%- if (loop.first and content) or (not loop.first) %}{{- '\n' }}{%- endif %}
+                {%- if tool_call.function %}{%- set tool_call = tool_call.function %}{%- endif %}
+                {{- '<tool_call>\n{\"name\": \"' -}}
+                {{- tool_call.name -}}
+                {{- '\", \"arguments\": ' -}}
+                {%- if tool_call.arguments is string -%}
+                    {{- tool_call.arguments -}}
+                {%- else -%}
+                    {{- tool_call.arguments | tojson -}}
+                {%- endif -%}
+                {{- '}\n</tool_call>' -}}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|im_end|>\n' }}
+
+    {%- elif message.role == "tool" %}
+        {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}
+            {{- '<|im_start|>user' }}
+        {%- endif %}
+        {{- '\n<tool_response>\n' + message.content + '\n</tool_response>' }}
+        {%- if loop.last or (messages[loop.index0 + 1].role != "tool") %}
+            {{- '<|im_end|>\n' }}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}
+
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if _enable_thinking %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}
