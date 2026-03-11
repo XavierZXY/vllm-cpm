@@ -1,30 +1,26 @@
-import math
-from typing import Iterable, List, Optional
 import json
+import math
+from copy import deepcopy
+from threading import Thread
+from typing import List, Optional
+
 import torch
 import torchvision
-
-from threading import Thread
-from copy import deepcopy
 from PIL import Image
-from transformers import AutoProcessor, Qwen3PreTrainedModel, Qwen3ForCausalLM, TextIteratorStreamer
-from vllm.model_executor.models.utils import AutoWeightsLoader
+from transformers import (
+    AutoProcessor,
+    Qwen3ForCausalLM,
+    Qwen3PreTrainedModel,
+    TextIteratorStreamer,
+)
 
 from .configuration_minicpm import MiniCPMVConfig
 from .modeling_navit_siglip import SiglipVisionTransformer
 from .resampler import Resampler
 
 
-def _prefix_parallel_plan(plan, prefix):
-    if not plan:
-        return {}
-    return {f"{prefix}.{name}": style for name, style in plan.items()}
-
-
 class MiniCPMVPreTrainedModel(Qwen3PreTrainedModel):
     config_class = MiniCPMVConfig
-    base_model_prefix = "llm.model"
-    input_modalities = ("text", "image")
 
 
 class MiniCPMV(MiniCPMVPreTrainedModel):
@@ -37,29 +33,21 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
         self.resampler = self.init_resampler(self.embed_dim, self.vision_dim)
         self.processor = None
 
-        self.terminators = ['<|im_end|>', '<|endoftext|>']
-
-        llm_tp_plan = getattr(self.llm, "tp_plan", None)
-        if llm_tp_plan:
-            self._tp_plan = _prefix_parallel_plan(llm_tp_plan, "llm")
-        else:
-            qwen_tp_plan = getattr(self.config, "base_model_tp_plan", {}) or {}
-            self._tp_plan = _prefix_parallel_plan(qwen_tp_plan, "llm.model")
-            self._tp_plan["llm.lm_head"] = "colwise_gather_output"
+        self.terminators = ["<|im_end|>", "<|endoftext|>"]
 
     def init_vision_module(self):
         # same as HuggingFaceM4/siglip-so400m-14-980-flash-attn2-navit add tgt_sizes
-        if self.config._attn_implementation == 'flash_attention_2':
-            self.config.vision_config._attn_implementation = 'flash_attention_2'
+        if self.config._attn_implementation == "flash_attention_2":
+            self.config.vision_config._attn_implementation = "flash_attention_2"
         else:
             # not suport sdpa
-            self.config.vision_config._attn_implementation = 'eager'
+            self.config.vision_config._attn_implementation = "eager"
         model = SiglipVisionTransformer(self.config.vision_config)
         if self.config.drop_vision_last_layer:
             model.encoder.layers = model.encoder.layers[:-1]
 
-        setattr(model, 'embed_dim', model.embeddings.embed_dim)
-        setattr(model, 'patch_size', model.embeddings.patch_size)
+        setattr(model, "embed_dim", model.embeddings.embed_dim)
+        setattr(model, "patch_size", model.embeddings.patch_size)
 
         return model
 
@@ -70,16 +58,14 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
             num_heads=embed_dim // 128,
             kv_dim=vision_dim,
             adaptive=True,
-            batch_infer=self.config.batch_3d_resampler
+            batch_infer=self.config.batch_3d_resampler,
         )
 
     def get_input_embeddings(self):
         return self.llm.get_input_embeddings()
 
     def set_input_embeddings(self, value):
-        # Delegate to Qwen3ForCausalLM so the underlying
-        # `llm.model.embed_tokens` stays in sync.
-        self.llm.set_input_embeddings(value)
+        self.llm.embed_tokens = value
 
     def get_output_embeddings(self):
         return self.llm.lm_head
@@ -93,150 +79,131 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
     def get_decoder(self):
         return self.llm
 
-    def _compute_vision_hidden_states(self, pixel_values_list, tgt_sizes, temporal_ids=None):
-        dtype = self.llm.model.embed_tokens.weight.dtype
-        device = self.llm.model.embed_tokens.weight.device
-        all_pixel_values = []
-        all_temporal_ids = None
-
-        for pixel_values in pixel_values_list:
-            all_pixel_values.extend(
-                [item.flatten(end_dim=1).permute(1, 0) for item in pixel_values]
-            )
-
-        if temporal_ids is not None:
-            all_temporal_ids = []
-            for temporal_ids_per_item in temporal_ids:
-                all_temporal_ids.extend(temporal_ids_per_item)
-
-        if not all_pixel_values:
-            return None
-
-        if isinstance(tgt_sizes, torch.Tensor):
-            tgt_sizes = tgt_sizes.type(torch.int32)
-        else:
-            tgt_sizes = [tgt_size for tgt_size in tgt_sizes if isinstance(tgt_size, torch.Tensor)]
-            tgt_sizes = torch.vstack(tgt_sizes).type(torch.int32)
-
-        max_patches = torch.max(tgt_sizes[:, 0] * tgt_sizes[:, 1])
-
-        all_pixel_values = torch.nn.utils.rnn.pad_sequence(
-            all_pixel_values,
-            batch_first=True,
-            padding_value=0.0,
-        )
-        batch_size, seq_len, _ = all_pixel_values.shape
-        all_pixel_values = all_pixel_values.permute(0, 2, 1).reshape(
-            batch_size, 3, -1, seq_len
-        )
-
-        patch_attn_mask = torch.zeros(
-            (batch_size, 1, max_patches),
-            dtype=torch.bool,
-            device=device,
-        )
-        for i in range(batch_size):
-            patch_attn_mask[i, 0, :tgt_sizes[i][0] * tgt_sizes[i][1]] = True
-
-        vision_batch_size = self.config.vision_batch_size
-        all_pixel_values = all_pixel_values.type(dtype)
-        if batch_size > vision_batch_size:
-            hidden_states = []
-            for i in range(0, batch_size, vision_batch_size):
-                start_idx = i
-                end_idx = i + vision_batch_size
-                hidden_states.append(
-                    self.vpm(
-                        all_pixel_values[start_idx:end_idx],
-                        patch_attention_mask=patch_attn_mask[start_idx:end_idx],
-                        tgt_sizes=tgt_sizes[start_idx:end_idx],
-                    ).last_hidden_state
-                )
-            vision_embedding = torch.cat(hidden_states, dim=0)
-        else:
-            vision_embedding = self.vpm(
-                all_pixel_values,
-                patch_attention_mask=patch_attn_mask,
-                tgt_sizes=tgt_sizes,
-            ).last_hidden_state
-
-        return self.resampler(vision_embedding, tgt_sizes, all_temporal_ids)
-
-    def get_image_features(self, pixel_values, tgt_sizes=None, temporal_ids=None, **kwargs):
-        if pixel_values is None:
-            return None
-
-        if isinstance(pixel_values, torch.Tensor):
-            pixel_values_list = [[pixel_values]]
-        elif pixel_values and isinstance(pixel_values[0], torch.Tensor):
-            pixel_values_list = [pixel_values]
-        else:
-            pixel_values_list = pixel_values
-
-        if tgt_sizes is None:
-            raise ValueError("tgt_sizes is required for MiniCPMV image feature extraction")
-
-        return self._compute_vision_hidden_states(
-            pixel_values_list,
-            tgt_sizes,
-            temporal_ids=temporal_ids,
-        )
-
     def get_vllm_embedding(self, data):
-        if 'vision_hidden_states' not in data:
+        if "vision_hidden_states" not in data:
             dtype = self.llm.model.embed_tokens.weight.dtype
             device = self.llm.model.embed_tokens.weight.device
-            tgt_sizes = data['tgt_sizes']
-            pixel_values_list = data['pixel_values']
-            temporal_ids = data.get('temporal_ids', None)
+            tgt_sizes = data["tgt_sizes"]
+            pixel_values_list = data["pixel_values"]
+            temporal_ids = data.get("temporal_ids", None)
             vision_hidden_states = []
+            all_pixel_values = []
+            img_cnt = []
+            all_temporal_ids = None
+
+            for pixel_values in pixel_values_list:
+                img_cnt.append(len(pixel_values))
+                all_pixel_values.extend(
+                    [i.flatten(end_dim=1).permute(1, 0) for i in pixel_values]
+                )
+
+            if temporal_ids is not None:
+                all_temporal_ids = []
+                for t in temporal_ids:
+                    all_temporal_ids.extend(t)
 
             # exist image
-            if any(len(pixel_values) > 0 for pixel_values in pixel_values_list):
-                vision_embedding = self._compute_vision_hidden_states(
-                    pixel_values_list,
-                    tgt_sizes,
-                    temporal_ids=temporal_ids,
+            if all_pixel_values:
+                tgt_sizes = [
+                    tgt_size
+                    for tgt_size in tgt_sizes
+                    if isinstance(tgt_size, torch.Tensor)
+                ]
+                tgt_sizes = torch.vstack(tgt_sizes).type(torch.int32)
+
+                max_patches = torch.max(tgt_sizes[:, 0] * tgt_sizes[:, 1])
+
+                all_pixel_values = torch.nn.utils.rnn.pad_sequence(
+                    all_pixel_values, batch_first=True, padding_value=0.0
+                )
+                B, L, _ = all_pixel_values.shape
+                all_pixel_values = all_pixel_values.permute(0, 2, 1).reshape(
+                    B, 3, -1, L
+                )
+
+                patch_attn_mask = torch.zeros(
+                    (B, 1, max_patches), dtype=torch.bool, device=device
+                )
+                for i in range(B):
+                    patch_attn_mask[i, 0, : tgt_sizes[i][0] * tgt_sizes[i][1]] = True
+
+                vision_batch_size = self.config.vision_batch_size
+                all_pixel_values = all_pixel_values.type(dtype)
+                if B > vision_batch_size:
+                    hs = []
+                    for i in range(0, B, vision_batch_size):
+                        start_idx = i
+                        end_idx = i + vision_batch_size
+                        tmp_hs = self.vpm(
+                            all_pixel_values[start_idx:end_idx],
+                            patch_attention_mask=patch_attn_mask[start_idx:end_idx],
+                            tgt_sizes=tgt_sizes[start_idx:end_idx],
+                        ).last_hidden_state
+                        hs.append(tmp_hs)
+                    vision_embedding = torch.cat(hs, dim=0)
+                else:
+                    vision_embedding = self.vpm(
+                        all_pixel_values,
+                        patch_attention_mask=patch_attn_mask,
+                        tgt_sizes=tgt_sizes,
+                    ).last_hidden_state
+                vision_embedding = self.resampler(
+                    vision_embedding, tgt_sizes, all_temporal_ids
                 )
 
                 start = 0
                 for pixel_values in pixel_values_list:
                     img_cnt = len(pixel_values)
                     if img_cnt > 0:
-                        vision_hidden_states.append(vision_embedding[start: start + img_cnt])
+                        vision_hidden_states.append(
+                            vision_embedding[start : start + img_cnt]
+                        )
                         start += img_cnt
                     else:
                         vision_hidden_states.append([])
-            else: # no image
+            else:  # no image
                 if self.training:
                     dummy_image = torch.zeros(
-                        (1, 3, 224, 224),
-                        device=device, dtype=dtype
+                        (1, 3, 224, 224), device=device, dtype=dtype
                     )
-                    tgt_sizes = torch.Tensor([[(224 // self.config.patch_size), math.ceil(224 / self.config.patch_size)]]).type(torch.int32)
-                    dummy_feature = self.resampler(self.vpm(dummy_image).last_hidden_state, tgt_sizes)
+                    tgt_sizes = torch.Tensor(
+                        [
+                            [
+                                (224 // self.config.patch_size),
+                                math.ceil(224 / self.config.patch_size),
+                            ]
+                        ]
+                    ).type(torch.int32)
+                    dummy_feature = self.resampler(
+                        self.vpm(dummy_image).last_hidden_state, tgt_sizes
+                    )
                 else:
                     dummy_feature = []
                 for _ in range(len(pixel_values_list)):
                     vision_hidden_states.append(dummy_feature)
 
         else:
-            vision_hidden_states = data['vision_hidden_states']
+            vision_hidden_states = data["vision_hidden_states"]
 
-        if hasattr(self.llm.config, 'scale_emb'):
-            vllm_embedding = self.llm.model.embed_tokens(data['input_ids']) * self.llm.config.scale_emb
+        if hasattr(self.llm.config, "scale_emb"):
+            vllm_embedding = (
+                self.llm.model.embed_tokens(data["input_ids"])
+                * self.llm.config.scale_emb
+            )
         else:
-            vllm_embedding = self.llm.model.embed_tokens(data['input_ids'])
+            vllm_embedding = self.llm.model.embed_tokens(data["input_ids"])
 
-        vision_hidden_states = [i.type(vllm_embedding.dtype) if isinstance(
-            i, torch.Tensor) else i for i in vision_hidden_states]
+        vision_hidden_states = [
+            i.type(vllm_embedding.dtype) if isinstance(i, torch.Tensor) else i
+            for i in vision_hidden_states
+        ]
 
-        bs = len(data['input_ids'])
+        bs = len(data["input_ids"])
         device = vllm_embedding.device
         embed_dim = vllm_embedding.shape[-1]
 
         updated_vllm_embedding = torch.empty_like(vllm_embedding)
-        
+
         for i in range(bs):
             cur_vs_hs = vision_hidden_states[i]
             cur_vllm_emb = vllm_embedding[i]
@@ -244,14 +211,16 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
             if len(cur_vs_hs) == 0:
                 updated_vllm_embedding[i] = cur_vllm_emb
                 continue
-                
-            cur_image_bound = data['image_bound'][i]
+
+            cur_image_bound = data["image_bound"][i]
 
             if len(cur_image_bound) > 0:
-                image_indices = torch.cat([
-                    torch.arange(r[0], r[1], dtype=torch.long) 
-                    for r in cur_image_bound
-                ]).to(device)
+                image_indices = torch.cat(
+                    [
+                        torch.arange(r[0], r[1], dtype=torch.long)
+                        for r in cur_image_bound
+                    ]
+                ).to(device)
 
                 indices_expanded = image_indices.view(-1, 1).expand(-1, embed_dim)
                 vision_features = cur_vs_hs.view(-1, embed_dim)
@@ -274,16 +243,12 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
 
         return vllm_embedding, vision_hidden_states
 
-
     def forward(self, data, **kwargs):
         if isinstance(data, torch.Tensor):
             attention_mask = torch.ones_like(data, dtype=torch.bool)
-            kwargs = {'attention_mask': attention_mask}
-            return self.llm(
-                input_ids=data,
-                **kwargs
-            )
-    
+            kwargs = {"attention_mask": attention_mask}
+            return self.llm(input_ids=data, **kwargs)
+
         if data is None:
             data = {
                 "input_ids": kwargs.pop("input_ids", None),
@@ -299,7 +264,7 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
             kwargs.pop("tgt_sizes", None)
             kwargs.pop("position_ids", None)
         kwargs.pop("inputs_embeds", None)
-    
+
         vllm_embedding, vision_hidden_states = self.get_vllm_embedding(data)
 
         position_ids = data["position_ids"]
@@ -315,17 +280,19 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
             input_ids=None,
             position_ids=position_ids,
             inputs_embeds=vllm_embedding,
-            **kwargs
+            **kwargs,
         )
-    
-    def _decode(self, inputs_embeds, tokenizer, attention_mask, decode_text=False, **kwargs):
+
+    def _decode(
+        self, inputs_embeds, tokenizer, attention_mask, decode_text=False, **kwargs
+    ):
         terminators = [tokenizer.convert_tokens_to_ids(i) for i in self.terminators]
         output = self.llm.generate(
             inputs_embeds=inputs_embeds,
             pad_token_id=0,
             eos_token_id=terminators,
             attention_mask=attention_mask,
-            **kwargs
+            **kwargs,
         )
         if decode_text:
             return self._decode_text(output, tokenizer)
@@ -335,16 +302,16 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
         terminators = [tokenizer.convert_tokens_to_ids(i) for i in self.terminators]
         streamer = TextIteratorStreamer(tokenizer=tokenizer)
         generation_kwargs = {
-            'inputs_embeds': inputs_embeds,
-            'pad_token_id': 0,
-            'eos_token_id': terminators,
-            'streamer': streamer
+            "inputs_embeds": inputs_embeds,
+            "pad_token_id": 0,
+            "eos_token_id": terminators,
+            "streamer": streamer,
         }
         generation_kwargs.update(kwargs)
 
         thread = Thread(target=self.llm.generate, kwargs=generation_kwargs)
         thread.start()
-    
+
         return streamer
 
     def _decode_text(self, result_ids, tokenizer):
@@ -372,7 +339,7 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
         return_vision_hidden_states=False,
         stream=False,
         decode_text=False,
-        **kwargs
+        **kwargs,
     ):
         assert input_ids is not None
         assert len(input_ids) == len(pixel_values)
@@ -385,7 +352,7 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
 
         if vision_hidden_states is None:
             model_inputs["pixel_values"] = pixel_values
-            model_inputs['tgt_sizes'] = tgt_sizes
+            model_inputs["tgt_sizes"] = tgt_sizes
         else:
             model_inputs["vision_hidden_states"] = vision_hidden_states
 
@@ -396,13 +363,21 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
             ) = self.get_vllm_embedding(model_inputs)
 
             if stream:
-                result = self._decode_stream(model_inputs["inputs_embeds"], tokenizer, **kwargs)
+                result = self._decode_stream(
+                    model_inputs["inputs_embeds"], tokenizer, **kwargs
+                )
             else:
-                result = self._decode(model_inputs["inputs_embeds"], tokenizer, attention_mask, decode_text=decode_text, **kwargs)
+                result = self._decode(
+                    model_inputs["inputs_embeds"],
+                    tokenizer,
+                    attention_mask,
+                    decode_text=decode_text,
+                    **kwargs,
+                )
 
         if return_vision_hidden_states:
             return result, vision_hidden_states
-        
+
         return result
 
     def chat(
@@ -416,13 +391,13 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
         min_new_tokens=0,
         sampling=True,
         max_inp_length=16384,
-        system_prompt='',
+        system_prompt="",
         stream=False,
         max_slice_nums=None,
         use_image_id=None,
         temporal_ids=None,
         enable_thinking=False,
-        **kwargs
+        **kwargs,
     ):
         if isinstance(msgs[0], list):
             batched = True
@@ -430,25 +405,43 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
             batched = False
         msgs_list = msgs
         images_list = image
-        
+
         if batched is False:
             images_list, msgs_list = [images_list], [msgs_list]
         else:
-            assert images_list is None, "Please integrate image to msgs when using batch inference."
+            assert images_list is None, (
+                "Please integrate image to msgs when using batch inference."
+            )
             images_list = [None] * len(msgs_list)
-        assert len(images_list) == len(msgs_list), "The batch dim of images_list and msgs_list should be the same."
+        assert len(images_list) == len(msgs_list), (
+            "The batch dim of images_list and msgs_list should be the same."
+        )
 
         if processor is None:
             if self.processor is None:
-                self.processor = AutoProcessor.from_pretrained(self.config._name_or_path, trust_remote_code=True)
+                self.processor = AutoProcessor.from_pretrained(
+                    self.config._name_or_path, trust_remote_code=True
+                )
             processor = self.processor
-        
-        assert self.config.query_num == processor.image_processor.image_feature_size, "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
-        assert self.config.patch_size == processor.image_processor.patch_size, "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
-        assert self.config.use_image_id == processor.image_processor.use_image_id, "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
-        assert self.config.slice_config.max_slice_nums == processor.image_processor.max_slice_nums, "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
-        assert self.config.slice_mode == processor.image_processor.slice_mode, "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
 
+        assert self.config.query_num == processor.image_processor.image_feature_size, (
+            "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
+        )
+        assert self.config.patch_size == processor.image_processor.patch_size, (
+            "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
+        )
+        assert self.config.use_image_id == processor.image_processor.use_image_id, (
+            "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
+        )
+        assert (
+            self.config.slice_config.max_slice_nums
+            == processor.image_processor.max_slice_nums
+        ), (
+            "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
+        )
+        assert self.config.slice_mode == processor.image_processor.slice_mode, (
+            "These two values should be the same. Check `config.json` and `preprocessor_config.json`."
+        )
 
         prompts_lists = []
         input_images_lists = []
@@ -482,26 +475,32 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
                 msg["content"] = "\n".join(cur_msgs)
 
             if system_prompt:
-                sys_msg = {'role': 'system', 'content': system_prompt}
-                copy_msgs = [sys_msg] + copy_msgs        
+                sys_msg = {"role": "system", "content": system_prompt}
+                copy_msgs = [sys_msg] + copy_msgs
 
-
-            prompts_lists.append(processor.tokenizer.apply_chat_template(copy_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking))
+            prompts_lists.append(
+                processor.tokenizer.apply_chat_template(
+                    copy_msgs,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                )
+            )
             input_images_lists.append(images)
 
         if enable_thinking:
-            prefill_answer = '<think>\n'
+            prefill_answer = "<think>\n"
         else:
-            prefill_answer = ''
+            prefill_answer = ""
 
         inputs = processor(
-            prompts_lists, 
-            input_images_lists, 
+            prompts_lists,
+            input_images_lists,
             max_slice_nums=max_slice_nums,
             use_image_id=use_image_id,
             temporal_ids=temporal_ids,
-            return_tensors="pt", 
-            max_length=max_inp_length
+            return_tensors="pt",
+            max_length=max_inp_length,
         ).to(self.device)
 
         if sampling:
@@ -511,20 +510,16 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
             }
             if not enable_thinking:
                 generation_config.update(
-                    {
-                        "top_p": 0.8,
-                        "top_k": 100,
-                        "repetition_penalty": 1.03
-                    }
+                    {"top_p": 0.8, "top_k": 100, "repetition_penalty": 1.03}
                 )
         else:
             generation_config = {
                 "num_beams": 3,
                 "repetition_penalty": 1.2,
             }
-            
+
         if min_new_tokens > 0:
-            generation_config['min_new_tokens'] = min_new_tokens
+            generation_config["min_new_tokens"] = min_new_tokens
 
         generation_config.update(
             (k, kwargs[k]) for k in generation_config.keys() & kwargs.keys()
@@ -539,38 +534,24 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
                 vision_hidden_states=vision_hidden_states,
                 stream=stream,
                 decode_text=True,
-                **generation_config
+                **generation_config,
             )
-        
+
         if stream:
+
             def stream_gen():
                 for text in prefill_answer:
                     yield text
                 for text in res:
                     for term in self.terminators:
-                        text = text.replace(term, '')
+                        text = text.replace(term, "")
                     yield text
+
             return stream_gen()
 
         else:
             if batched:
                 answer = [prefill_answer + i if prefill_answer else i for i in res]
             else:
-                answer = prefill_answer + res[0] if prefill_answer else '' + res[0]
+                answer = prefill_answer + res[0] if prefill_answer else "" + res[0]
             return answer
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        print("********** load weights **********")
-        loader = AutoWeightsLoader(self, skip_prefixes=["apm.", "audio", "tts"])
-
-        def transform_weights():
-            for name, loaded_weight in weights:
-                if name == "lm_head.weight":
-                    yield "llm.lm_head.weight", loaded_weight
-                    continue
-                yield name, loaded_weight
-
-        loaded_weights = loader.load_weights(transform_weights())
-        if "llm.lm_head.weight" in loaded_weights:
-            loaded_weights.add("lm_head.weight")
-        return loaded_weights

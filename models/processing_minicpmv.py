@@ -16,15 +16,25 @@
 Processor class for MiniCPMV.
 """
 
-from typing import List, Optional, Union, Dict, Any
-import torch
 import re
+from typing import Any, Dict, List, Optional, Union
 
+import torch
 from transformers.image_processing_utils import BatchFeature
 from transformers.image_utils import ImageInput
 from transformers.processing_utils import ProcessorMixin
-from transformers.tokenization_utils_base import PaddingStrategy, PreTokenizedInput, TextInput, TruncationStrategy
-from transformers.utils import TensorType, requires_backends, is_torch_dtype, is_torch_device
+from transformers.tokenization_utils_base import (
+    PaddingStrategy,
+    PreTokenizedInput,
+    TextInput,
+    TruncationStrategy,
+)
+from transformers.utils import (
+    TensorType,
+    is_torch_device,
+    is_torch_dtype,
+    requires_backends,
+)
 
 from .image_processing_minicpmv import MiniCPMVBatchFeature
 
@@ -42,6 +52,7 @@ class MiniCPMVProcessor(ProcessorMixin):
         tokenizer ([`LlamaTokenizerWrapper`], *optional*):
             The tokenizer is a required input.
     """
+
     attributes = ["image_processor", "tokenizer"]
     image_processor_class = "AutoImageProcessor"
     tokenizer_class = "AutoTokenizer"
@@ -50,40 +61,11 @@ class MiniCPMVProcessor(ProcessorMixin):
         super().__init__(image_processor, tokenizer)
         self.version = image_processor.version
 
-    def _get_num_multimodal_tokens(
-        self,
-        image_sizes=None,
-        max_slice_nums: Optional[int] = None,
-        **kwargs,
-    ) -> Dict[str, List[int]]:
-        """vLLM compatibility hook used by transformers multimodal backend.
-
-        Returns a conservative token estimate per image item.
-        """
-        if image_sizes is None:
-            return {"num_image_tokens": [0]}
-
-        if max_slice_nums is None:
-            max_slice_nums = getattr(self.image_processor, "max_slice_nums", 1)
-
-        image_feature_size = getattr(self.image_processor, "image_feature_size", None)
-        if image_feature_size is None:
-            image_feature_size = 64
-
-        # MiniCPM-V image placeholder tokens scale roughly with
-        # (num_slices + 1) * image_feature_size.
-        per_image_tokens = (int(max_slice_nums) + 1) * int(image_feature_size)
-
-        if not isinstance(image_sizes, (list, tuple)):
-            image_sizes = [image_sizes]
-
-        return {
-            "num_image_tokens": [per_image_tokens for _ in image_sizes],
-        }
-    
     def __call__(
         self,
-        text: Union[TextInput, PreTokenizedInput, List[TextInput], List[PreTokenizedInput]],
+        text: Union[
+            TextInput, PreTokenizedInput, List[TextInput], List[PreTokenizedInput]
+        ],
         images: ImageInput = None,
         max_length: Optional[int] = None,
         do_pad: Optional[bool] = True,
@@ -91,15 +73,29 @@ class MiniCPMVProcessor(ProcessorMixin):
         use_image_id: bool = None,
         temporal_ids: Optional[Union[List[List[int]], List[List[List[int]]]]] = None,
         return_tensors: Optional[Union[str, TensorType]] = TensorType.PYTORCH,
-        **kwargs
+        **kwargs,
     ) -> MiniCPMVBatchFeature:
 
         if images is not None:
             # image_inputs = self.image_processor(images, do_pad=do_pad, max_slice_nums=max_slice_nums, return_tensors=return_tensors)
-            image_inputs = self.image_processor(images, do_pad=do_pad, max_slice_nums=max_slice_nums, temporal_ids=temporal_ids, return_tensors=return_tensors)
+            image_inputs = self.image_processor(
+                images,
+                do_pad=do_pad,
+                max_slice_nums=max_slice_nums,
+                temporal_ids=temporal_ids,
+                return_tensors=return_tensors,
+            )
         # return self._convert_images_texts_to_inputs(image_inputs, text, max_slice_nums=max_slice_nums, use_image_id=use_image_id, max_length=max_length, **kwargs)
-        return self._convert_images_texts_to_inputs(image_inputs, text, max_slice_nums=max_slice_nums, use_image_id=use_image_id, max_length=max_length, temporal_ids=temporal_ids, **kwargs)
-    
+        return self._convert_images_texts_to_inputs(
+            image_inputs,
+            text,
+            max_slice_nums=max_slice_nums,
+            use_image_id=use_image_id,
+            max_length=max_length,
+            temporal_ids=temporal_ids,
+            **kwargs,
+        )
+
     # Copied from transformers.models.clip.processing_clip.CLIPProcessor.batch_decode with CLIP->Llama
     def batch_decode(self, *args, **kwargs):
         """
@@ -114,10 +110,12 @@ class MiniCPMVProcessor(ProcessorMixin):
                 result = result[1:]
             if result[-1] == self.tokenizer.eos_id:
                 result = result[:-1]
-            result_text.append(self.tokenizer.decode(result, *args[1:], **kwargs).strip())
+            result_text.append(
+                self.tokenizer.decode(result, *args[1:], **kwargs).strip()
+            )
         return result_text
         # return self.tokenizer.batch_decode(*args, **kwargs)
-    
+
     # Copied from transformers.models.clip.processing_clip.CLIPProcessor.decode with CLIP->Llama
     def decode(self, *args, **kwargs):
         """
@@ -128,13 +126,13 @@ class MiniCPMVProcessor(ProcessorMixin):
         result = result[result != 0]
         if result[0] == self.tokenizer.bos_id:
             result = result[1:]
-        if result[-1] == self.tokenizer.eos_id or (hasattr(self.tokenizer, "eot_id") and result[-1] == self.tokenizer.eot_id):
+        if result[-1] == self.tokenizer.eos_id or (
+            hasattr(self.tokenizer, "eot_id") and result[-1] == self.tokenizer.eot_id
+        ):
             result = result[:-1]
         return self.tokenizer.decode(result, *args[1:], **kwargs).strip()
 
-    def _convert(
-        self, input_str, max_inp_length: Optional[int] = None
-    ):
+    def _convert(self, input_str, max_inp_length: Optional[int] = None):
         if self.version > 2.5 or not getattr(self.tokenizer, "add_bos_token", False):
             input_ids = self.tokenizer.encode(input_str)
         else:
@@ -143,8 +141,12 @@ class MiniCPMVProcessor(ProcessorMixin):
             input_ids = input_ids[:max_inp_length]
         input_ids = torch.tensor(input_ids, dtype=torch.int32)
 
-        start_cond = (input_ids == self.tokenizer.im_start_id) | (input_ids == self.tokenizer.slice_start_id)
-        end_cond = (input_ids == self.tokenizer.im_end_id) | (input_ids == self.tokenizer.slice_end_id)
+        start_cond = (input_ids == self.tokenizer.im_start_id) | (
+            input_ids == self.tokenizer.slice_start_id
+        )
+        end_cond = (input_ids == self.tokenizer.im_end_id) | (
+            input_ids == self.tokenizer.slice_end_id
+        )
 
         image_start_tokens = torch.where(start_cond)[0]
         image_start_tokens += 1
@@ -161,24 +163,36 @@ class MiniCPMVProcessor(ProcessorMixin):
         return input_ids, image_bounds
 
     def _convert_images_texts_to_inputs(
-            self, 
-            images, 
-            texts: Union[str, List[str]], 
-            truncation=None, 
-            max_length=None,
-            max_slice_nums=None,
-            use_image_id=None, 
-            return_tensors=None,
-            **kwargs
-        ):
+        self,
+        images,
+        texts: Union[str, List[str]],
+        truncation=None,
+        max_length=None,
+        max_slice_nums=None,
+        use_image_id=None,
+        return_tensors=None,
+        **kwargs,
+    ):
         if images is None or not len(images):
-            model_inputs = self.tokenizer(texts, return_tensors=return_tensors, truncation=truncation, max_length=max_length, **kwargs)
+            model_inputs = self.tokenizer(
+                texts,
+                return_tensors=return_tensors,
+                truncation=truncation,
+                max_length=max_length,
+                **kwargs,
+            )
             return MiniCPMVBatchFeature(data={**model_inputs})
-        
+
         pattern = "(<image>./</image>)"
         # images, image_sizes, tgt_sizes = images["pixel_values"], images["image_sizes"], images["tgt_sizes"]
-        images, image_sizes, tgt_sizes, temporal_ids, skip_image_idx = images["pixel_values"], images["image_sizes"], images["tgt_sizes"], images["temporal_ids"], images["skip_image_idx"]
-        
+        images, image_sizes, tgt_sizes, temporal_ids, skip_image_idx = (
+            images["pixel_values"],
+            images["image_sizes"],
+            images["tgt_sizes"],
+            images["temporal_ids"],
+            images["skip_image_idx"],
+        )
+
         if isinstance(texts, str):
             texts = [texts]
         input_ids_list = []
@@ -191,42 +205,42 @@ class MiniCPMVProcessor(ProcessorMixin):
 
             for i in range(len(image_tags)):
                 if i in skip_idx:
-                    image_placeholder = ''
+                    image_placeholder = ""
                     text_chunk = text_chunks[i].strip()
-                    
+
                 else:
-                    image_placeholder = self.image_processor.get_slice_image_placeholder(
-                        image_sizes[index][i], 
-                        i,
-                        max_slice_nums,
-                        use_image_id
+                    image_placeholder = (
+                        self.image_processor.get_slice_image_placeholder(
+                            image_sizes[index][i], i, max_slice_nums, use_image_id
+                        )
                     )
                     text_chunk = text_chunks[i]
-                
+
                 final_text = final_text + text_chunk + image_placeholder
-                        
+
             final_text += text_chunks[-1]
 
             input_ids, image_bounds = self._convert(final_text, max_length)
             input_ids_list.append(input_ids)
             image_bounds_list.append(image_bounds)
         padded_input_ids, padding_lengths = self.pad(
-            input_ids_list,
-            padding_side="left"
+            input_ids_list, padding_side="left"
         )
         for i, length in enumerate(padding_lengths):
             image_bounds_list[i] = image_bounds_list[i] + length
         attention_mask = padded_input_ids.ne(0)
 
-        return MiniCPMVBatchFeature(data={
-            "input_ids": padded_input_ids,
-            "attention_mask": attention_mask,
-            "pixel_values": images,
-            "image_sizes": image_sizes,
-            "image_bound": image_bounds_list,
-            "tgt_sizes": tgt_sizes,
-            "temporal_ids": temporal_ids
-        })
+        return MiniCPMVBatchFeature(
+            data={
+                "input_ids": padded_input_ids,
+                "attention_mask": attention_mask,
+                "pixel_values": images,
+                "image_sizes": image_sizes,
+                "image_bound": image_bounds_list,
+                "tgt_sizes": tgt_sizes,
+                "temporal_ids": temporal_ids,
+            }
+        )
 
     @property
     # Copied from transformers.models.clip.processing_clip.CLIPProcessor.model_input_names
@@ -234,7 +248,6 @@ class MiniCPMVProcessor(ProcessorMixin):
         tokenizer_input_names = self.tokenizer.model_input_names
         image_processor_input_names = self.image_processor.model_input_names
         return list(dict.fromkeys(tokenizer_input_names + image_processor_input_names))
-
 
     def pad(self, inputs, max_length=None, padding_value=0, padding_side="left"):
         items = []

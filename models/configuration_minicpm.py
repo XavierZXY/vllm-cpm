@@ -1,11 +1,12 @@
 # coding=utf-8
-""" MiniCPMV model configuration"""
+"""MiniCPMV model configuration"""
 
 import os
 from typing import Union
 
+from transformers import PretrainedConfig, Qwen3Config
 from transformers.utils import logging
-from transformers import Qwen3Config, PretrainedConfig
+
 from .modeling_navit_siglip import SiglipVisionConfig
 
 logger = logging.get_logger(__name__)
@@ -27,22 +28,29 @@ class MiniCPMVSliceConfig(PretrainedConfig):
         self.scale_resolution = scale_resolution
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: Union[str, os.PathLike], **kwargs) -> "PretrainedConfig":
+    def from_pretrained(
+        cls, pretrained_model_name_or_path: Union[str, os.PathLike], **kwargs
+    ) -> "PretrainedConfig":
         cls._set_token_in_kwargs(kwargs)
 
-        config_dict, kwargs = cls.get_config_dict(pretrained_model_name_or_path, **kwargs)
+        config_dict, kwargs = cls.get_config_dict(
+            pretrained_model_name_or_path, **kwargs
+        )
 
         if config_dict.get("model_type") == "minicpmv":
             config_dict = config_dict["slice_config"]
 
-        if "model_type" in config_dict and hasattr(cls, "model_type") and config_dict["model_type"] != cls.model_type:
+        if (
+            "model_type" in config_dict
+            and hasattr(cls, "model_type")
+            and config_dict["model_type"] != cls.model_type
+        ):
             logger.warning(
                 f"You are using a model of type {config_dict['model_type']} to instantiate a model of type "
                 f"{cls.model_type}. This is not supported for all configurations of models and can yield errors."
             )
 
         return cls.from_dict(config_dict, **kwargs)
-
 
 
 class MiniCPMVConfig(Qwen3Config):

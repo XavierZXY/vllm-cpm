@@ -1,13 +1,13 @@
 from functools import partial
 from itertools import chain
-from typing import Optional, Tuple, List
-import numpy as np
+from typing import List, Optional, Tuple
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn.init import trunc_normal_
-
 from transformers.integrations import is_deepspeed_zero3_enabled
+
 
 def get_2d_sincos_pos_embed(embed_dim, image_size):
     """
@@ -33,8 +33,12 @@ def get_2d_sincos_pos_embed_from_grid(embed_dim, grid):
     assert embed_dim % 2 == 0
 
     # use half of dimensions to encode grid_h
-    emb_h = get_1d_sincos_pos_embed_from_grid_new(embed_dim // 2, grid[0])  # (H, W, D/2)
-    emb_w = get_1d_sincos_pos_embed_from_grid_new(embed_dim // 2, grid[1])  # (H, W, D/2)
+    emb_h = get_1d_sincos_pos_embed_from_grid_new(
+        embed_dim // 2, grid[0]
+    )  # (H, W, D/2)
+    emb_w = get_1d_sincos_pos_embed_from_grid_new(
+        embed_dim // 2, grid[1]
+    )  # (H, W, D/2)
 
     emb = np.concatenate([emb_h, emb_w], axis=-1)  # (H, W, D)
     return emb
@@ -48,16 +52,17 @@ def get_1d_sincos_pos_embed_from_grid_new(embed_dim, pos):
     """
     assert embed_dim % 2 == 0
     omega = np.arange(embed_dim // 2, dtype=np.float32)
-    omega /= embed_dim / 2.
-    omega = 1. / 10000 ** omega  # (D/2,)
+    omega /= embed_dim / 2.0
+    omega = 1.0 / 10000**omega  # (D/2,)
 
-    out = np.einsum('hw,d->hwd', pos, omega)  # (H, W, D/2), outer product
+    out = np.einsum("hw,d->hwd", pos, omega)  # (H, W, D/2), outer product
 
     emb_sin = np.sin(out)  # (H, W, D/2)
     emb_cos = np.cos(out)  # (H, W, D/2)
 
     emb = np.concatenate([emb_sin, emb_cos], axis=-1)  # (H, W, D)
     return emb
+
 
 def get_1d_sincos_pos_embed_from_temporal_size(embed_dim, pos):
     """
@@ -67,14 +72,14 @@ def get_1d_sincos_pos_embed_from_temporal_size(embed_dim, pos):
     """
     assert embed_dim % 2 == 0
     omega = np.arange(embed_dim // 2, dtype=np.float32)
-    omega /= embed_dim / 2.
-    omega = 1. / 10000**omega  # (D/2,)
+    omega /= embed_dim / 2.0
+    omega = 1.0 / 10000**omega  # (D/2,)
 
     pos = pos.reshape(-1)  # (M,)
-    out = np.einsum('m,d->md', pos, omega)  # (M, D/2), outer product
+    out = np.einsum("m,d->md", pos, omega)  # (M, D/2), outer product
 
-    emb_sin = np.sin(out) # (M, D/2)
-    emb_cos = np.cos(out) # (M, D/2)
+    emb_sin = np.sin(out)  # (M, D/2)
+    emb_cos = np.cos(out)  # (M, D/2)
 
     emb = np.concatenate([emb_sin, emb_cos], axis=1)  # (M, D)
     return emb
@@ -89,16 +94,16 @@ class Resampler(nn.Module):
     """
 
     def __init__(
-            self,
-            num_queries,
-            embed_dim,
-            num_heads,
-            kv_dim=None,
-            norm_layer=partial(nn.LayerNorm, eps=1e-6),
-            adaptive=False,
-            max_size=(70, 70),
-            max_temporal_size=72000,
-            batch_infer=False 
+        self,
+        num_queries,
+        embed_dim,
+        num_heads,
+        kv_dim=None,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        adaptive=False,
+        max_size=(70, 70),
+        max_temporal_size=72000,
+        batch_infer=False,
     ):
         super().__init__()
         self.num_queries = num_queries
@@ -110,7 +115,7 @@ class Resampler(nn.Module):
         self.batch_infer = batch_infer
 
         self.query = nn.Parameter(torch.zeros(self.num_queries, embed_dim))
-        trunc_normal_(self.query, std=.02)
+        trunc_normal_(self.query, std=0.02)
 
         if kv_dim is not None and kv_dim != embed_dim:
             self.kv_proj = nn.Linear(kv_dim, embed_dim, bias=False)
@@ -122,16 +127,20 @@ class Resampler(nn.Module):
         self.ln_kv = norm_layer(embed_dim)
 
         self.ln_post = norm_layer(embed_dim)
-        self.proj = nn.Parameter((embed_dim ** -0.5) * torch.randn(embed_dim, embed_dim))
+        self.proj = nn.Parameter((embed_dim**-0.5) * torch.randn(embed_dim, embed_dim))
 
         self._set_2d_pos_cache(self.max_size)
         self._set_temporal_pos_cache(self.max_temporal_size)
         self.apply(self._init_weights)
 
-    def _set_2d_pos_cache(self, max_size, device='cpu'):
+    def _set_2d_pos_cache(self, max_size, device="cpu"):
         if is_deepspeed_zero3_enabled():
-            device='cuda'
-        pos_embed = torch.from_numpy(get_2d_sincos_pos_embed(self.embed_dim, max_size)).float().to(device)
+            device = "cuda"
+        pos_embed = (
+            torch.from_numpy(get_2d_sincos_pos_embed(self.embed_dim, max_size))
+            .float()
+            .to(device)
+        )
         self.register_buffer("pos_embed", pos_embed, persistent=False)
 
     def _adjust_pos_cache(self, tgt_sizes, device):
@@ -140,12 +149,20 @@ class Resampler(nn.Module):
         if max_h > self.max_size[0] or max_w > self.max_size[1]:
             self.max_size = [max(max_h, self.max_size[0]), max(max_w, self.max_size[1])]
             self._set_2d_pos_cache(self.max_size, device)
-    
-    def _set_temporal_pos_cache(self, max_temporal_size, device='cpu'):
+
+    def _set_temporal_pos_cache(self, max_temporal_size, device="cpu"):
         temporal_size = np.arange(max_temporal_size, dtype=np.float32)
-        pos_embed = torch.from_numpy(get_1d_sincos_pos_embed_from_temporal_size(self.embed_dim, temporal_size)).float().to(device)
+        pos_embed = (
+            torch.from_numpy(
+                get_1d_sincos_pos_embed_from_temporal_size(
+                    self.embed_dim, temporal_size
+                )
+            )
+            .float()
+            .to(device)
+        )
         self.register_buffer("temporal_pos_embed", pos_embed, persistent=False)
-    
+
     def _adjust_temporal_pos_cache(self, max_temporal_size, device):
         if max_temporal_size > self.max_temporal_size:
             self.max_temporal_size = max_temporal_size
@@ -153,7 +170,7 @@ class Resampler(nn.Module):
 
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
-            trunc_normal_(m.weight, std=.02)
+            trunc_normal_(m.weight, std=0.02)
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.constant_(m.bias, 0)
         elif isinstance(m, nn.LayerNorm):
@@ -162,7 +179,7 @@ class Resampler(nn.Module):
 
     def _initialize_weights(self, m):
         if isinstance(m, nn.Linear):
-            trunc_normal_(m.weight, std=.02)
+            trunc_normal_(m.weight, std=0.02)
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.constant_(m.bias, 0)
         elif isinstance(m, nn.LayerNorm):
@@ -191,18 +208,22 @@ class Resampler(nn.Module):
             if max_temporal_size > self.max_temporal_size:
                 self._adjust_temporal_pos_cache(max_temporal_size, device)
 
-
         max_patch_len = torch.max(patch_len)
-        key_padding_mask = torch.zeros((bs, max_patch_len), dtype=torch.bool, device=device)
+        key_padding_mask = torch.zeros(
+            (bs, max_patch_len), dtype=torch.bool, device=device
+        )
 
         pos_embed = []
         for i in range(bs):
             tgt_h, tgt_w = tgt_sizes[i]
-            pos_embed.append(self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype))  # patches * D
-            key_padding_mask[i, patch_len[i]:] = True
+            pos_embed.append(
+                self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype)
+            )  # patches * D
+            key_padding_mask[i, patch_len[i] :] = True
 
         pos_embed = torch.nn.utils.rnn.pad_sequence(
-            pos_embed, batch_first=True, padding_value=0.0).permute(1, 0, 2)  # BLD => L * B * D
+            pos_embed, batch_first=True, padding_value=0.0
+        ).permute(1, 0, 2)  # BLD => L * B * D
 
         x = self.kv_proj(x)  # B * L * D
         x = self.ln_kv(x).permute(1, 0, 2)  # L * B * D
@@ -215,24 +236,35 @@ class Resampler(nn.Module):
             tgt_h, tgt_w = tgt_sizes[i]
             if temporal_pos_emb:
                 if temporal_ids_flatten[i] == -1:
-                    pos_embed_temporal.append(torch.zeros(self.embed_dim, dtype=dtype, device=device))
+                    pos_embed_temporal.append(
+                        torch.zeros(self.embed_dim, dtype=dtype, device=device)
+                    )
                 else:
-                    pos_embed_temporal.append(self.temporal_pos_embed[temporal_ids_flatten[i]].to(dtype)) # D
+                    pos_embed_temporal.append(
+                        self.temporal_pos_embed[temporal_ids_flatten[i]].to(dtype)
+                    )  # D
 
-            pos_embed_2d.append(self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype))  # patches * D
-            key_padding_mask[i, patch_len[i]:] = True
+            pos_embed_2d.append(
+                self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype)
+            )  # patches * D
+            key_padding_mask[i, patch_len[i] :] = True
 
         pos_embed_2d = torch.nn.utils.rnn.pad_sequence(
-            pos_embed_2d, batch_first=True, padding_value=0.0).permute(1, 0, 2)  # BLD => L * B * D
-        
+            pos_embed_2d, batch_first=True, padding_value=0.0
+        ).permute(1, 0, 2)  # BLD => L * B * D
+
         v = x
         k = x + pos_embed_2d
-        
+
         if self.batch_infer:
-            out = self.batch_attn_forward(q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask)
-        else: # save gpu memory
-            out = self.foreach_attn_forward(q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask)
-        
+            out = self.batch_attn_forward(
+                q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask
+            )
+        else:  # save gpu memory
+            out = self.foreach_attn_forward(
+                q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask
+            )
+
         #  out: Q * B * D
         x = out.permute(1, 0, 2)  # B * Q * D
 
@@ -240,12 +272,12 @@ class Resampler(nn.Module):
         x = x @ self.proj
         return x
 
-
     def _repeat(self, query, N: int):
         return query.unsqueeze(1).repeat(1, N, 1)
-    
 
-    def batch_attn_forward(self, q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask):
+    def batch_attn_forward(
+        self, q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask
+    ):
         bs = k.shape[1]
 
         if pos_embed_temporal:
@@ -261,26 +293,40 @@ class Resampler(nn.Module):
             for tp in temporal_ids:
                 end = start + len(tp)
                 # # L * (end-start) * D -> (end-start) * L * D -> 1 * L*(end-start) * D
-                merge_k.append(k[:, start: end, :].permute(1, 0, 2).reshape(-1, self.embed_dim))
-                merge_v.append(v[:, start: end, :].permute(1, 0, 2).reshape(-1, self.embed_dim))
-                merge_key_padding_mask.append(key_padding_mask[start: end, :].reshape(-1, 1))
+                merge_k.append(
+                    k[:, start:end, :].permute(1, 0, 2).reshape(-1, self.embed_dim)
+                )
+                merge_v.append(
+                    v[:, start:end, :].permute(1, 0, 2).reshape(-1, self.embed_dim)
+                )
+                merge_key_padding_mask.append(
+                    key_padding_mask[start:end, :].reshape(-1, 1)
+                )
 
                 start = end
-                            
-            k = torch.nn.utils.rnn.pad_sequence(merge_k, batch_first=True, padding_value=0.0).permute(1, 0, 2)  # L*(end-start)
-            v = torch.nn.utils.rnn.pad_sequence(merge_v, batch_first=True, padding_value=0.0).permute(1, 0, 2)  # L*(end-start)
-            key_padding_mask = torch.nn.utils.rnn.pad_sequence(merge_key_padding_mask, batch_first=True, padding_value=True).squeeze(-1)
+
+            k = torch.nn.utils.rnn.pad_sequence(
+                merge_k, batch_first=True, padding_value=0.0
+            ).permute(1, 0, 2)  # L*(end-start)
+            v = torch.nn.utils.rnn.pad_sequence(
+                merge_v, batch_first=True, padding_value=0.0
+            ).permute(1, 0, 2)  # L*(end-start)
+            key_padding_mask = torch.nn.utils.rnn.pad_sequence(
+                merge_key_padding_mask, batch_first=True, padding_value=True
+            ).squeeze(-1)
 
         out = self.attn(
             self._repeat(q, bs),  # Q * B * D
             k,  # L * B * D +  L * B * D
             v,
-            key_padding_mask=key_padding_mask)[0]
+            key_padding_mask=key_padding_mask,
+        )[0]
 
         return out
 
-
-    def foreach_attn_forward(self, q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask):
+    def foreach_attn_forward(
+        self, q, k, v, pos_embed_temporal, temporal_ids, key_padding_mask
+    ):
         bs = k.shape[1]
 
         if pos_embed_temporal:
@@ -294,7 +340,7 @@ class Resampler(nn.Module):
                 # 处理每个序列而不padding
                 curr_k = k[:, start:end, :].reshape(-1, self.embed_dim)
                 curr_v = v[:, start:end, :].reshape(-1, self.embed_dim)
-                curr_key_padding_mask = key_padding_mask[start: end, :].reshape(-1)
+                curr_key_padding_mask = key_padding_mask[start:end, :].reshape(-1)
                 curr_out = self.attn(
                     q,
                     curr_k,
@@ -313,6 +359,7 @@ class Resampler(nn.Module):
                 self._repeat(q, bs),  # Q * B * D
                 k,  # L * B * D +  L * B * D
                 v,
-                key_padding_mask=key_padding_mask)[0]
-            
+                key_padding_mask=key_padding_mask,
+            )[0]
+
         return out
