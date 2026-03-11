@@ -21,6 +21,7 @@ from .resampler import Resampler
 
 class MiniCPMVPreTrainedModel(Qwen3PreTrainedModel):
     config_class = MiniCPMVConfig
+    _supports_attention_backend = True
 
 
 class MiniCPMV(MiniCPMVPreTrainedModel):
@@ -34,6 +35,8 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
         self.processor = None
 
         self.terminators = ["<|im_end|>", "<|endoftext|>"]
+
+        self.post_init()
 
     def init_vision_module(self):
         # same as HuggingFaceM4/siglip-so400m-14-980-flash-attn2-navit add tgt_sizes
@@ -65,13 +68,13 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
         return self.llm.get_input_embeddings()
 
     def set_input_embeddings(self, value):
-        self.llm.embed_tokens = value
+        self.llm.set_input_embeddings(value)
 
     def get_output_embeddings(self):
         return self.llm.lm_head
 
     def set_output_embeddings(self, new_embeddings):
-        self.llm.lm_head = new_embeddings
+        self.llm.set_output_embeddings(new_embeddings)
 
     def set_decoder(self, decoder):
         self.llm = decoder
@@ -79,108 +82,111 @@ class MiniCPMV(MiniCPMVPreTrainedModel):
     def get_decoder(self):
         return self.llm
 
+    def get_vision_hidden_states(self, data):
+        dtype = self.llm.model.embed_tokens.weight.dtype
+        device = self.llm.model.embed_tokens.weight.device
+        tgt_sizes = data["tgt_sizes"]
+        pixel_values_list = data["pixel_values"]
+        temporal_ids = data.get("temporal_ids", None)
+        vision_hidden_states = []
+        all_pixel_values = []
+        img_cnt = []
+        all_temporal_ids = None
+
+        for pixel_values in pixel_values_list:
+            img_cnt.append(len(pixel_values))
+            all_pixel_values.extend(
+                [i.flatten(end_dim=1).permute(1, 0) for i in pixel_values]
+            )
+
+        if temporal_ids is not None:
+            all_temporal_ids = []
+            for temporal_group in temporal_ids:
+                all_temporal_ids.extend(temporal_group)
+
+        if all_pixel_values:
+            tgt_sizes = [
+                tgt_size for tgt_size in tgt_sizes if isinstance(tgt_size, torch.Tensor)
+            ]
+            tgt_sizes = torch.vstack(tgt_sizes).type(torch.int32)
+
+            max_patches = torch.max(tgt_sizes[:, 0] * tgt_sizes[:, 1])
+
+            all_pixel_values = torch.nn.utils.rnn.pad_sequence(
+                all_pixel_values, batch_first=True, padding_value=0.0
+            )
+            batch_size, _, _ = all_pixel_values.shape
+            all_pixel_values = all_pixel_values.permute(0, 2, 1).reshape(
+                batch_size, 3, -1, all_pixel_values.shape[1]
+            )
+
+            patch_attn_mask = torch.zeros(
+                (batch_size, 1, max_patches), dtype=torch.bool, device=device
+            )
+            for i in range(batch_size):
+                patch_attn_mask[i, 0, : tgt_sizes[i][0] * tgt_sizes[i][1]] = True
+
+            vision_batch_size = self.config.vision_batch_size
+            all_pixel_values = all_pixel_values.type(dtype)
+            if batch_size > vision_batch_size:
+                hidden_states = []
+                for i in range(0, batch_size, vision_batch_size):
+                    hidden_states.append(
+                        self.vpm(
+                            all_pixel_values[i : i + vision_batch_size],
+                            patch_attention_mask=patch_attn_mask[
+                                i : i + vision_batch_size
+                            ],
+                            tgt_sizes=tgt_sizes[i : i + vision_batch_size],
+                        ).last_hidden_state
+                    )
+                vision_embedding = torch.cat(hidden_states, dim=0)
+            else:
+                vision_embedding = self.vpm(
+                    all_pixel_values,
+                    patch_attention_mask=patch_attn_mask,
+                    tgt_sizes=tgt_sizes,
+                ).last_hidden_state
+
+            vision_embedding = self.resampler(
+                vision_embedding, tgt_sizes, all_temporal_ids
+            )
+
+            start = 0
+            for pixel_values in pixel_values_list:
+                image_count = len(pixel_values)
+                if image_count > 0:
+                    vision_hidden_states.append(
+                        vision_embedding[start : start + image_count]
+                    )
+                    start += image_count
+                else:
+                    vision_hidden_states.append([])
+        else:
+            if self.training:
+                dummy_image = torch.zeros((1, 3, 224, 224), device=device, dtype=dtype)
+                tgt_sizes = torch.Tensor(
+                    [
+                        [
+                            (224 // self.config.patch_size),
+                            math.ceil(224 / self.config.patch_size),
+                        ]
+                    ]
+                ).type(torch.int32)
+                dummy_feature = self.resampler(
+                    self.vpm(dummy_image).last_hidden_state, tgt_sizes
+                )
+            else:
+                dummy_feature = []
+
+            for _ in range(len(pixel_values_list)):
+                vision_hidden_states.append(dummy_feature)
+
+        return vision_hidden_states
+
     def get_vllm_embedding(self, data):
         if "vision_hidden_states" not in data:
-            dtype = self.llm.model.embed_tokens.weight.dtype
-            device = self.llm.model.embed_tokens.weight.device
-            tgt_sizes = data["tgt_sizes"]
-            pixel_values_list = data["pixel_values"]
-            temporal_ids = data.get("temporal_ids", None)
-            vision_hidden_states = []
-            all_pixel_values = []
-            img_cnt = []
-            all_temporal_ids = None
-
-            for pixel_values in pixel_values_list:
-                img_cnt.append(len(pixel_values))
-                all_pixel_values.extend(
-                    [i.flatten(end_dim=1).permute(1, 0) for i in pixel_values]
-                )
-
-            if temporal_ids is not None:
-                all_temporal_ids = []
-                for t in temporal_ids:
-                    all_temporal_ids.extend(t)
-
-            # exist image
-            if all_pixel_values:
-                tgt_sizes = [
-                    tgt_size
-                    for tgt_size in tgt_sizes
-                    if isinstance(tgt_size, torch.Tensor)
-                ]
-                tgt_sizes = torch.vstack(tgt_sizes).type(torch.int32)
-
-                max_patches = torch.max(tgt_sizes[:, 0] * tgt_sizes[:, 1])
-
-                all_pixel_values = torch.nn.utils.rnn.pad_sequence(
-                    all_pixel_values, batch_first=True, padding_value=0.0
-                )
-                B, L, _ = all_pixel_values.shape
-                all_pixel_values = all_pixel_values.permute(0, 2, 1).reshape(
-                    B, 3, -1, L
-                )
-
-                patch_attn_mask = torch.zeros(
-                    (B, 1, max_patches), dtype=torch.bool, device=device
-                )
-                for i in range(B):
-                    patch_attn_mask[i, 0, : tgt_sizes[i][0] * tgt_sizes[i][1]] = True
-
-                vision_batch_size = self.config.vision_batch_size
-                all_pixel_values = all_pixel_values.type(dtype)
-                if B > vision_batch_size:
-                    hs = []
-                    for i in range(0, B, vision_batch_size):
-                        start_idx = i
-                        end_idx = i + vision_batch_size
-                        tmp_hs = self.vpm(
-                            all_pixel_values[start_idx:end_idx],
-                            patch_attention_mask=patch_attn_mask[start_idx:end_idx],
-                            tgt_sizes=tgt_sizes[start_idx:end_idx],
-                        ).last_hidden_state
-                        hs.append(tmp_hs)
-                    vision_embedding = torch.cat(hs, dim=0)
-                else:
-                    vision_embedding = self.vpm(
-                        all_pixel_values,
-                        patch_attention_mask=patch_attn_mask,
-                        tgt_sizes=tgt_sizes,
-                    ).last_hidden_state
-                vision_embedding = self.resampler(
-                    vision_embedding, tgt_sizes, all_temporal_ids
-                )
-
-                start = 0
-                for pixel_values in pixel_values_list:
-                    img_cnt = len(pixel_values)
-                    if img_cnt > 0:
-                        vision_hidden_states.append(
-                            vision_embedding[start : start + img_cnt]
-                        )
-                        start += img_cnt
-                    else:
-                        vision_hidden_states.append([])
-            else:  # no image
-                if self.training:
-                    dummy_image = torch.zeros(
-                        (1, 3, 224, 224), device=device, dtype=dtype
-                    )
-                    tgt_sizes = torch.Tensor(
-                        [
-                            [
-                                (224 // self.config.patch_size),
-                                math.ceil(224 / self.config.patch_size),
-                            ]
-                        ]
-                    ).type(torch.int32)
-                    dummy_feature = self.resampler(
-                        self.vpm(dummy_image).last_hidden_state, tgt_sizes
-                    )
-                else:
-                    dummy_feature = []
-                for _ in range(len(pixel_values_list)):
-                    vision_hidden_states.append(dummy_feature)
+            vision_hidden_states = self.get_vision_hidden_states(data)
 
         else:
             vision_hidden_states = data["vision_hidden_states"]

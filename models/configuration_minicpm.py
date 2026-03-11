@@ -56,6 +56,7 @@ class MiniCPMVSliceConfig(PretrainedConfig):
 class MiniCPMVConfig(Qwen3Config):
     model_type = "minicpmv"
     keys_to_ignore_at_inference = ["past_key_values"]
+    base_model_tp_plan = {}
 
     default_vision_config = {
         "hidden_size": 1152,

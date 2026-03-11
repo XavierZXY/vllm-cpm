@@ -665,6 +665,9 @@ class ModelConfig:
     def _get_transformers_backend_cls(self) -> str:
         """Determine which Transformers modeling backend class will be used if
         `model_impl` is set to `transformers` or `auto`."""
+        if self.architectures and self.architectures[0] == "MiniCPMV":
+            return "TransformersMiniCPMVForCausalLM"
+
         cls = "Transformers"
         # Prefer nested-config detection, but also support VLM configs that expose
         # vision modules at top level (e.g. custom remote-code models).

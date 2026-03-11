@@ -537,6 +537,10 @@ _TRANSFORMERS_BACKEND_MODELS = {
         "transformers",
         "TransformersMultiModalMoEForCausalLM",
     ),
+    "TransformersMiniCPMVForCausalLM": (
+        "transformers",
+        "TransformersMiniCPMVForCausalLM",
+    ),
     # Embedding models
     "TransformersEmbeddingModel": ("transformers", "TransformersEmbeddingModel"),
     "TransformersMoEEmbeddingModel": ("transformers", "TransformersMoEEmbeddingModel"),
