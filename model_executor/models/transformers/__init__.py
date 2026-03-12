@@ -218,11 +218,7 @@ class TransformersMiniCPMVForCausalLM(MultiModalMixin, CausalMixin, Base):
         if inputs_embeds is not None:
             inputs_embeds = inputs_embeds[None, ...]
 
-        if (
-            self.embed_scale is not None
-            and input_ids is not None
-            and inputs_embeds is None
-        ):
+        if input_ids is not None and inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
             input_ids = None
 
