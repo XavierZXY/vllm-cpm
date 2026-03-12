@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
@@ -57,6 +58,23 @@ else:
     BaseMultiModalProcessorCache = object
 
 logger = init_logger(__name__)
+
+
+def _should_debug_mm_prompt() -> bool:
+    return os.getenv("VLLM_DEBUG_PROMPTS", "").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _truncate_debug_prompt(prompt: str, limit: int = 4000) -> str:
+    if len(prompt) <= limit:
+        return prompt
+
+    return f"{prompt[:limit]}\n...[truncated {len(prompt) - limit} chars]"
+
 
 _S = TypeVar("_S", str, list[int])
 
@@ -1618,6 +1636,25 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     ) -> tuple[list[int], Mapping[str, list[PlaceholderFeaturesInfo]]]:
         tokenizer = self.info.get_tokenizer()
 
+        debug_enabled = _should_debug_mm_prompt()
+        if debug_enabled:
+            request_id = get_current_request_id()
+            logger.info(
+                "MM prompt before replacement (request_id=%s):\n%s",
+                request_id,
+                _truncate_debug_prompt(
+                    _seq2text(tokenizer, token_ids, use_cache=False)
+                ),
+            )
+            logger.info(
+                "MM prompt replacement targets (request_id=%s): %s",
+                request_id,
+                {
+                    modality: [u[0].target for u in updates]
+                    for modality, updates in mm_prompt_updates.items()
+                },
+            )
+
         new_token_ids, match_result = self._apply_token_matches(
             token_ids,
             mm_prompt_updates,
@@ -1637,6 +1674,10 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             all(update_idx is not None for update_idx in update_idxs)
             for update_idxs in match_result.values()
         ):
+            if debug_enabled:
+                logger.warning(
+                    "MM token-level replacement incomplete, falling back to text matching."
+                )
             new_text, match_result = self._apply_text_matches(
                 _seq2text(tokenizer, token_ids, use_cache=False),
                 mm_prompt_updates,
@@ -1647,6 +1688,16 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         matched_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](list)
         for modality, update_idxs in match_result.items():
             for item_idx, update_idx in enumerate(update_idxs):
+                if debug_enabled and update_idx is None:
+                    logger.error(
+                        "MM prompt replacement failed (request_id=%s, modality=%s, item_idx=%s). Prompt was:\n%s",
+                        get_current_request_id(),
+                        modality,
+                        item_idx,
+                        _truncate_debug_prompt(
+                            _seq2text(tokenizer, token_ids, use_cache=False)
+                        ),
+                    )
                 assert update_idx is not None, (
                     "Failed to apply prompt replacement for "
                     f"mm_items[{modality!r}][{item_idx}]"
@@ -1660,6 +1711,15 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             new_token_ids,
             dict(matched_updates),
         )
+
+        if debug_enabled:
+            logger.info(
+                "MM prompt after replacement (request_id=%s):\n%s",
+                get_current_request_id(),
+                _truncate_debug_prompt(
+                    _seq2text(tokenizer, new_token_ids, use_cache=False)
+                ),
+            )
 
         return new_token_ids, placeholders
 

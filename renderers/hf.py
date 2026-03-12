@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
 import itertools
+import os
 from collections import defaultdict, deque
 from collections.abc import Set
 from functools import lru_cache
@@ -45,6 +46,22 @@ else:
 
 
 logger = init_logger(__name__)
+
+
+def _should_debug_rendered_prompt() -> bool:
+    return os.getenv("VLLM_DEBUG_PROMPTS", "").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _truncate_debug_prompt(prompt: str, limit: int = 4000) -> str:
+    if len(prompt) <= limit:
+        return prompt
+
+    return f"{prompt[:limit]}\n...[truncated {len(prompt) - limit} chars]"
 
 
 _PROCESSOR_CHAT_TEMPLATES = dict[tuple[str, bool], str | None]()
@@ -656,6 +673,12 @@ class HfRenderer(BaseRenderer):
             **params.get_apply_chat_template_kwargs(),
         )
 
+        if _should_debug_rendered_prompt():
+            logger.info(
+                "Rendered chat prompt before MM processing:\n%s",
+                _truncate_debug_prompt(prompt_raw),
+            )
+
         # NOTE: use_unified_vision_chunk is currently specific to Kimi-K2.5
         # model which uses unified vision chunks for both images and videos.
         if (
@@ -709,6 +732,12 @@ class HfRenderer(BaseRenderer):
             conversation,
             **params.get_apply_chat_template_kwargs(),
         )
+
+        if _should_debug_rendered_prompt():
+            logger.info(
+                "Rendered chat prompt before MM processing:\n%s",
+                _truncate_debug_prompt(prompt_raw),
+            )
 
         # NOTE: use_unified_vision_chunk is currently specific to Kimi-K2.5
         # model which uses unified vision chunks for both images and videos.
